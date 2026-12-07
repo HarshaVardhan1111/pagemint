@@ -138,6 +138,13 @@ class PageMint:
         except BrowserUnavailableError as e:
             raise BrowserUnavailableError(f"{BrowserRenderer.install_hint()} ({e.message})" if "playwright install" not in e.message else e.message) from e
 
+    def _drop_script_warning_if_complete(self, page: dict) -> dict:
+        """Failed analytics scripts are common; only warn about failed scripts when the page looks incomplete."""
+        complete = page["_text_len"] >= APP_ROOT_TEXT_CHARS and page["_markers"] < TEMPLATE_MARKERS_NEED_JS
+        if complete:
+            page["warnings"] = [w for w in page["warnings"] if "did not load in the browser" not in w]
+        return page
+
     async def _get_page(self, url: str, format: str, render_js: bool) -> dict:
         """Fetch and convert one page. Raises PageMintError on failure.
 
@@ -151,7 +158,7 @@ class PageMint:
                 raise HTTPStatusError(res.url, res.status_code)
             page = self._build_page(res, format)
             page["rendered_js"] = True
-            return page
+            return self._drop_script_warning_if_complete(page)
         res = await self.fetcher.fetch(url)
         if res.status_code >= 400:
             raise HTTPStatusError(res.url, res.status_code)
@@ -176,7 +183,7 @@ class PageMint:
             return page
         if rendered["_markers"] < page["_markers"] or rendered["_text_len"] > page["_text_len"]:
             rendered["rendered_js"] = True
-            return rendered
+            return self._drop_script_warning_if_complete(rendered)
         page["warnings"] += [w for w in rendered["warnings"] if w not in page["warnings"]]
         if templated:
             page["warnings"].append(
