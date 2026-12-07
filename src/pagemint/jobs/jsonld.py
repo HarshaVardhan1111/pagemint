@@ -184,13 +184,29 @@ def _job_links(html: str, page_url: str) -> list[str]:
     return out
 
 
+async def _rendered_job_links(client: "PageMint", url: str, deadline: float) -> list[str]:
+    """Job links of a careers page whose list is built by JavaScript (one browser render, if available)."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 5:
+        return []
+    try:
+        rendered = await asyncio.wait_for(client._render(url), timeout=remaining)
+    except (PageMintError, asyncio.TimeoutError) as e:
+        log.debug("could not render %s for job links: %s", url, e)
+        return []
+    return _job_links(rendered.text, rendered.url)
+
+
 async def read_careers_page(client: "PageMint", url: str, deadline: float) -> list[Job]:
     """Jobs from a careers page: its own JobPosting data, else up to 30 linked job pages."""
     res = await client.fetcher.fetch(url)
     jobs = parse_jobpostings(res.text, res.url)
     if jobs:
         return jobs
-    for link in _job_links(res.text, res.url)[:MAX_JOB_PAGES]:
+    links = _job_links(res.text, res.url)
+    if not links:
+        links = await _rendered_job_links(client, res.url, deadline)
+    for link in links[:MAX_JOB_PAGES]:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             break

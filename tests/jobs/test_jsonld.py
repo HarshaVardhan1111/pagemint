@@ -1,3 +1,5 @@
+import pytest
+
 import json
 import time
 
@@ -83,3 +85,26 @@ async def test_careers_page_deadline(server, client):
         server.route(f"/jobs/{i}", Response(page(dict(POSTING, title=f"J{i}")), delay=0.2))
     jobs = await read_careers_page(client, server.url("/jobs"), deadline=time.monotonic() + 0.5)
     assert 1 <= len(jobs) < 10
+
+
+async def test_careers_page_built_by_javascript_is_rendered_for_job_links(server):
+    import time as _time
+
+    from conftest import make_settings
+    from pagemint.client import PageMint
+    from pagemint.errors import BrowserUnavailableError
+    from pagemint.jobs.jsonld import read_careers_page
+
+    server.route("/careers", "<html><body><div id='list'></div><script>"
+                 "document.getElementById('list').innerHTML = '<a href=\"/careers/jobs/42/\">Analyst</a>';"
+                 "</script></body></html>")
+    server.route("/careers/jobs/42/", '<html><script type="application/ld+json">{"@context":"https://schema.org",'
+                 '"@type":"JobPosting","title":"Ad Ops Analyst","datePosted":"2026-11-20",'
+                 '"hiringOrganization":{"name":"Zeta"}}</script></html>')
+    async with PageMint(make_settings()) as c:
+        try:
+            await c.renderer.start()
+        except BrowserUnavailableError as e:
+            pytest.skip(f"browser not available: {e.message}")
+        jobs = await read_careers_page(c, server.url("/careers"), _time.monotonic() + 60)
+    assert [j.title for j in jobs] == ["Ad Ops Analyst"]

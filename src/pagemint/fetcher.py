@@ -164,8 +164,12 @@ class Fetcher:
         max_bytes: int | None = None,
         headers: dict | None = None,
         follow_redirects: bool = True,
+        stop_redirect_at=None,
     ) -> FetchResult:
         """Fetch ``url`` safely, following redirects (each hop re-checked).
+
+        ``stop_redirect_at(target) -> bool``: a redirect to a matching URL is not followed; the result
+        then has status 302, no body, and the target in ``headers["location"]``.
 
         With ``page=True`` only HTML/plain-text responses are accepted and the
         body is decoded into ``text``. ``method="POST"`` sends ``json_body`` as
@@ -176,7 +180,8 @@ class Fetcher:
             raise ValueError(f"unsupported method {method}")
         # The page timeout starts once the rate limiter lets the first request go,
         # so waiting in line behind other requests to the same site does not count.
-        return await self._fetch(url, page, check_robots, method, json_body, max_bytes, headers, follow_redirects)
+        return await self._fetch(url, page, check_robots, method, json_body, max_bytes, headers, follow_redirects,
+                                 stop_redirect_at)
 
     async def fetch_json(
         self,
@@ -238,6 +243,7 @@ class Fetcher:
     async def _fetch(
         self, url: str, page: bool, check_robots: bool, method: str = "GET", json_body=None,
         max_bytes: int | None = None, headers: dict | None = None, follow_redirects: bool = True,
+        stop_redirect_at=None,
     ) -> FetchResult:
         s = self.settings
         current = url
@@ -275,6 +281,9 @@ class Fetcher:
                 nxt = normalize_url(res, current)
                 if nxt is None:
                     raise InvalidURLError(f"{current} redirected to '{res}', which is not an http(s) URL.")
+                if stop_redirect_at is not None and stop_redirect_at(nxt):
+                    return FetchResult(url=current, status_code=302, headers={"location": nxt}, content=b"",
+                                       content_type="", redirects=redirects)
                 redirects.append(current)
                 current = nxt
                 continue

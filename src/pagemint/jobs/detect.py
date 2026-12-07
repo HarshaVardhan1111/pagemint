@@ -242,24 +242,133 @@ async def _detect_by_name(client: "PageMint", name: str) -> Detection:
     )
 
 
-async def _page_to_detection(client: "PageMint", url: str, company: str) -> Detection | None:
-    """A careers page that links to a hiring system or carries job data; None if it has neither."""
-    from pagemint.jobs.jsonld import parse_jobpostings
+# Pages that list all jobs (the path ends with one of these words), not single job pages.
+_LISTING_RE = re.compile(
+    r"/(?![a-z-]*saved)(?:[a-z-]*jobs|[a-z-]*openings|[a-z-]*positions|vacancies|job-search|search-jobs)/?$", re.I)
+MAX_LISTING_PAGES = 2
+MAX_JOB_PAGE_CHECKS = 3
+
+
+class _Page:
+    """A careers page that loaded but showed no hiring system or job data (kept for the browser step)."""
+
+    def __init__(self, url: str, listing: str | None):
+        self.url, self.listing = url, listing
+
+
+class _Refused:
+    """A careers address that robots.txt or the server refused (reported, never worked around)."""
+
+    def __init__(self, url: str, reason: str):
+        self.url, self.reason = url, reason
+
+
+async def _fetch_page(client: "PageMint", url: str):
+    """Fetch, but stop at a redirect to a hiring system (e.g. careers.x.com -> SmartRecruiters)."""
+    return await client.fetcher.fetch(url, stop_redirect_at=lambda target: board_from_url(target) is not None)
+
+
+async def _page_to_detection(client: "PageMint", url: str, company: str) -> "Detection | _Page | None":
+    """A careers page that links or redirects to a hiring system, or carries job data (itself or on the job
+    pages it links to). A page that loads without any of that comes back as _Page; failures as None."""
+    from pagemint.jobs.jsonld import _job_links, parse_jobpostings
+
+    from pagemint.errors import RobotsError
 
     try:
-        res = await client.fetcher.fetch(url)
+        res = await _fetch_page(client, url)
+    except RobotsError:
+        return _Refused(url, "blocked by robots.txt")
     except PageMintError as e:
         log.debug("careers guess %s failed: %s", url, e.message)
         return None
+    if res.status_code in (401, 403, 429):
+        return _Refused(url, f"refused access (HTTP {res.status_code})")
+    if res.status_code in (301, 302, 303, 307, 308) and res.headers.get("location"):
+        board = board_from_url(res.headers["location"])
+        board.careers_url = board.careers_url or res.headers["location"]
+        return await _detection_for_board(client, board, company)
     if not (200 <= res.status_code < 300):
         return None
     board = _board_in_html(res.text)
     if board is not None:
-        board.careers_url = res.url
+        board.careers_url = board.careers_url if board.system == "smartrecruiters" else res.url
         return await _detection_for_board(client, board, company)
     if parse_jobpostings(res.text, res.url):
-        return Detection(Board("jsonld", res.url, careers_url=res.url), company, "guessed",
-                         [f"Found job data on {res.url}. If this is not the company you meant, pass its careers-page URL."])
+        return _jsonld_detection(res.url, company, res.url)
+
+    # A "job openings" page linked from here may list the jobs or the hiring-system links.
+    from pagemint.links import links_from_doc, same_site
+    from pagemint.extract import parse_html
+
+    doc = parse_html(res.text)
+    links = [l for l in (links_from_doc(doc, res.url) if doc is not None else []) if same_site(l, res.url)]
+    from urllib.parse import urljoin
+
+    base = res.url if res.url.endswith("/") else res.url + "/"
+    listings = [l for l in dict.fromkeys(links) if _LISTING_RE.search(urlsplit(l).path) and l != res.url]
+    listings += [u for u in (urljoin(base, "jobs/"),) if u not in listings and u != res.url]
+    listing = None
+    for lurl in listings[:MAX_LISTING_PAGES]:
+        try:
+            lres = await _fetch_page(client, lurl)
+        except PageMintError:
+            continue
+        if lres.status_code in (301, 302, 303, 307, 308) and lres.headers.get("location"):
+            return await _detection_for_board(client, board_from_url(lres.headers["location"]), company)
+        if not 200 <= lres.status_code < 300:
+            continue
+        listing = listing or lres.url
+        board = _board_in_html(lres.text)
+        if board is not None:
+            return await _detection_for_board(client, board, company)
+        if parse_jobpostings(lres.text, lres.url):
+            return _jsonld_detection(lres.url, company, url)
+    # Job pages linked from the careers page that carry job data: read them with the general reader.
+    job_links = _job_links(res.text, res.url)
+    for jurl in [j for j in job_links if j not in listings][:MAX_JOB_PAGE_CHECKS]:
+        try:
+            jres = await client.fetcher.fetch(jurl)
+        except PageMintError:
+            continue
+        if parse_jobpostings(jres.text, jres.url):
+            return _jsonld_detection(listing or res.url, company, url)
+    return _Page(res.url, listing)
+
+
+def _jsonld_detection(careers_url: str, company: str, found_at: str) -> Detection:
+    return Detection(Board("jsonld", careers_url, careers_url=careers_url), company, "guessed",
+                     [f"Found job data on {careers_url}. If this is not the company you meant, pass its careers-page URL.",
+                      "This careers site has no hiring-system feed, so PageMint reads the job pages linked from it "
+                      "(up to 30). The company may have more jobs than shown."])
+
+
+async def _render_for_board(client: "PageMint", page: _Page, company: str) -> Detection | None:
+    """Last step: load the careers page in the browser (job lists are often built by JavaScript)."""
+    from pagemint.errors import BrowserUnavailableError
+
+    for url in [u for u in (page.listing, page.url) if u]:
+        try:
+            res = await client._render(url)
+        except BrowserUnavailableError:
+            return None
+        except PageMintError as e:
+            log.debug("render of %s failed: %s", url, e.message)
+            continue
+        board = _board_in_html(res.text)
+        if board is not None:
+            if board.system != "smartrecruiters":
+                board.careers_url = res.url
+            return await _detection_for_board(client, board, company)
+        from pagemint.jobs.jsonld import _job_links, parse_jobpostings
+
+        for jurl in _job_links(res.text, res.url)[:MAX_JOB_PAGE_CHECKS]:
+            try:
+                jres = await client.fetcher.fetch(jurl)
+            except PageMintError:
+                continue
+            if parse_jobpostings(jres.text, jres.url):
+                return _jsonld_detection(url, company, url)
     return None
 
 
@@ -308,16 +417,36 @@ async def _discover(client: "PageMint", name: str) -> Detection:
         for t in tasks:
             if not t.done():
                 t.cancel()
-    for url, t in zip(candidates, tasks):  # in priority order
-        if t.done() and not t.cancelled() and t.exception() is None and t.result() is not None:
-            det = t.result()
-            if det.board is not None and det.board.system not in ("smartrecruiters",):
-                det.warnings.insert(0, f"'{name}' is not on a hiring system by that name; found it through {url}.")
-            return det
+    results = [(u, t.result()) for u, t in zip(candidates, tasks)
+               if t.done() and not t.cancelled() and t.exception() is None and t.result() is not None]
+    for url, det in results:  # in priority order
+        if isinstance(det, Detection):
+            return _found_through(det, name, url)
+    refused = list(dict.fromkeys(f"{r.url} ({r.reason})" for _, r in results if isinstance(r, _Refused)))
+    if refused:
+        tried.append("pages that refused automated access: " + ", ".join(refused))
+    pages = [p for _, p in results if isinstance(p, _Page)]
+    seen: set[str] = set()
+    for page in pages:
+        if page.url in seen:
+            continue
+        seen.add(page.url)
+        det = await _render_for_board(client, page, name)
+        if det is not None:
+            return _found_through(det, name, page.listing or page.url)
+        tried.append(f"the careers page {page.url} in the browser")
+        break  # one browser render is enough; the guesses usually land on the same page
     return Detection(None, name, None, [
         f"Could not find '{name}'. Tried " + "; ".join(tried) + ". Pass its careers-page URL instead "
         "(Workday and other hiring systems need the URL)."
+        + (" PageMint does not get around robots.txt or access blocks." if refused else "")
     ])
+
+
+def _found_through(det: Detection, name: str, url: str) -> Detection:
+    if det.board is not None:
+        det.warnings.insert(0, f"'{name}' is not on a hiring system by that name; found it through {url}.")
+    return det
 
 
 def _board_in_html(text: str) -> Board | None:
@@ -333,7 +462,7 @@ def _board_in_html(text: str) -> Board | None:
 async def _detection_for_board(client: "PageMint", board: Board, company: str | None = None) -> Detection:
     if board.system == "smartrecruiters":
         return Detection(None, company or board.board, None,
-                         [smartrecruiters_message(company or board.board, board.careers_url)])
+                         [smartrecruiters_message(company or board.board, f"https://jobs.smartrecruiters.com/{board.board}")])
     listed = await _list(client, board)
     if listed is None:
         return Detection(board, company or board.board, "confirmed",

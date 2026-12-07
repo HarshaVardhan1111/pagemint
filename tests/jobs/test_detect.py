@@ -149,3 +149,31 @@ async def test_not_found_lists_what_was_tried(base, client, monkeypatch):
 def test_workable_short_job_links_are_not_accounts():
     assert detect.board_from_url("https://apply.workable.com/j/AB12CD34EF") is None
     assert detect.job_ref_from_url("https://apply.workable.com/acme/j/AB12CD34EF/")[1] == "AB12CD34EF"
+
+
+async def test_careers_redirect_to_hiring_system_is_followed_without_fetching_it(base, client, monkeypatch):
+    # careers.x.com -> jobs.smartrecruiters.com/X: recognised from the redirect alone.
+    monkeypatch.setattr(detect, "GUESS_URLS", (base.url("/site/{slug}/careers"),))
+    base.route("/site/zeta/careers", Response("", status=302,
+                                               headers={"Location": "https://careers.smartrecruiters.com/Zeta"}))
+    d = await detect.detect_company(client, "Zeta")
+    assert d.board is None and "SmartRecruiters" in d.warnings[0]
+
+
+async def test_careers_jobs_found_on_linked_job_pages(base, client, monkeypatch):
+    from fixtures import js as _js  # noqa: F401
+    monkeypatch.setattr(detect, "GUESS_URLS", (base.url("/site/{slug}/careers"),))
+    base.route("/site/zeta/careers", '<html><a href="/site/zeta/careers/jobs/r1/analyst">Analyst</a></html>')
+    posting = ('<html><script type="application/ld+json">{"@context":"https://schema.org","@type":"JobPosting",'
+               '"title":"Analyst","datePosted":"2026-11-20","hiringOrganization":{"name":"Zeta"},'
+               '"jobLocation":{"address":{"addressLocality":"Chennai","addressCountry":"IN"}}}</script></html>')
+    base.route("/site/zeta/careers/jobs/r1/analyst", posting)
+    d = await detect.detect_company(client, "Zeta")
+    assert d.board.system == "jsonld" and d.board.careers_url == base.url("/site/zeta/careers")
+
+
+async def test_robots_blocked_careers_page_is_reported(base, client, monkeypatch):
+    monkeypatch.setattr(detect, "GUESS_URLS", (base.url("/private/{slug}/careers"),))
+    base.route("/robots.txt", "User-agent: *\nDisallow: /private/\n")
+    d = await detect.detect_company(client, "Zeta")
+    assert d.board is None and "blocked by robots.txt" in d.warnings[0] and "does not get around" in d.warnings[0]
