@@ -156,14 +156,23 @@ class JobStore:
         row = self._find(name_or_id, user_id)
         return dict(row) if row else None
 
-    def remove_company(self, name_or_id: str, user_id: str = "local") -> bool:
+    def get_company_boards(self, name_or_id: str, user_id: str = "local") -> list[dict]:
+        """Every saved board of a company (a company can have one board per region or brand)."""
         row = self._find(name_or_id, user_id)
         if not row:
-            return False
-        self._exec("DELETE FROM companies WHERE id = ?", (row["id"],))
-        if not self._exec("SELECT 1 FROM companies WHERE key = ? LIMIT 1", (row["key"],)):
-            self._exec("DELETE FROM job_cache WHERE key = ?", (row["key"],))  # nobody else uses this feed
-        return True
+            return []
+        rows = self._exec("SELECT * FROM companies WHERE user_id = ? AND lower(name) = lower(?) ORDER BY id",
+                          (user_id, row["name"]))
+        return [dict(r) for r in rows] or [dict(row)]
+
+    def remove_company(self, name_or_id: str, user_id: str = "local") -> bool:
+        """Remove a company with all its boards."""
+        rows = self.get_company_boards(name_or_id, user_id)
+        for row in rows:
+            self._exec("DELETE FROM companies WHERE id = ?", (row["id"],))
+            if not self._exec("SELECT 1 FROM companies WHERE key = ? LIMIT 1", (row["key"],)):
+                self._exec("DELETE FROM job_cache WHERE key = ?", (row["key"],))  # nobody else uses this feed
+        return bool(rows)
 
     def list_companies(self, user_id: str = "local") -> list[dict]:
         return [dict(r) for r in self._exec("SELECT * FROM companies WHERE user_id = ? ORDER BY lower(name)", (user_id,))]

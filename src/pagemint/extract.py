@@ -48,6 +48,36 @@ class Extracted:
     main_html: str
     text_len: int
     doc: object | None = None  # the parsed (uncleaned) document, for link extraction
+    template_markers: int = 0  # unfilled {{ x }} / [[ x ]] placeholders: the page needs JavaScript
+    empty_app_roots: int = 0  # empty containers that a JavaScript app fills (React, Vue, Angular, Next...)
+
+
+# Placeholders of client-side templates (Angular, Vue, Handlebars, ...) left in the HTML when
+# the page's JavaScript has not run. Text inside <pre>/<code> (documentation) does not count.
+_TEMPLATE_RE = re.compile(r"\{\{[^{}\n]{1,80}\}\}|\[\[[^\[\]\n]{1,80}\]\]|\$\{[^{}\n]{1,80}\}|<%[^%\n]{1,80}%>")
+
+
+_APP_ROOT_XPATH = (
+    "//*[@data-react-class or @data-reactroot or @ng-app or @data-v-app or @id='root' or @id='app' "
+    "or @id='__next' or @id='__nuxt' or @id='___gatsby' or @id='svelte']"
+)
+
+
+def count_empty_app_roots(doc) -> int:
+    """App containers with (almost) no text: the content arrives with JavaScript."""
+    try:
+        nodes = doc.xpath(_APP_ROOT_XPATH)
+    except Exception:
+        return 0
+    return sum(1 for n in nodes if len(" ".join(n.text_content().split())) < 20)
+
+
+def count_template_markers(root) -> int:
+    texts = root.xpath(".//text()[not(ancestor::pre or ancestor::code or ancestor::script or ancestor::style)]")
+    return sum(len(_TEMPLATE_RE.findall(t)) for t in texts) + sum(
+        len(_TEMPLATE_RE.findall(v)) for el in root.iter() if isinstance(el.tag, str) for k, v in el.attrib.items()
+        if k in ("href", "src", "title", "alt", "value")
+    )
 
 
 def parse_html(html: str):
@@ -201,4 +231,6 @@ def extract_main(html: str, url: str, doc=None) -> Extracted:
     main = _pick_main(body)
     main_html = lxml_html.tostring(main, encoding="unicode", method="html")
     text_len = len(_clean_text(main.text_content()))
-    return Extracted(title=title, main_html=main_html, text_len=text_len, doc=doc)
+    markers = count_template_markers(body)
+    return Extracted(title=title, main_html=main_html, text_len=text_len, doc=doc, template_markers=markers,
+                     empty_app_roots=count_empty_app_roots(doc))

@@ -116,3 +116,39 @@ def test_specific_word_required_and_generic_words_weigh_less():
 def test_generic_only_query_still_works():
     jobs = [J("Senior Engineer"), J("Chef")]
     assert titles(filter_and_rank(jobs, "senior engineer", today=TODAY)) == ["Senior Engineer"]
+
+
+# ---- country searches also find jobs listed by city or state ---------------
+
+def test_country_matches_its_cities_and_states():
+    jobs = [J("A", location="Bangalore"), J("B", location="Chennai, Tamil Nadu"), J("C", location="Gurgaon"),
+            J("D", location="Karnataka"), J("E", location="Berlin"), J("F", location="Coimbatore")]
+    assert set(titles(filter_and_rank(jobs, location="India", today=TODAY))) == {"A", "B", "C", "D", "F"}
+
+
+def test_country_word_does_not_match_inside_other_words():
+    jobs = [J("A", location="Indianapolis, IN"), J("B", location="Indiana"), J("C", location="Pune, India")]
+    assert titles(filter_and_rank(jobs, location="India", today=TODAY)) == ["C"]
+
+
+def test_us_cities_states_and_state_codes():
+    jobs = [J("A", location="San Mateo, CA"), J("B", location="Austin, Texas"), J("C", location="Boston, MA, USA"),
+            J("D", location="Chennai, TN"), J("E", location="Toronto, ON")]
+    assert set(titles(filter_and_rank(jobs, location="United States", today=TODAY))) == {"A", "B", "C"}
+    assert set(titles(filter_and_rank(jobs, location="US", today=TODAY))) == {"A", "B", "C"}
+
+
+def test_more_city_aliases():
+    jobs = [J("A", location="Thiruvananthapuram"), J("B", location="Kochi"), J("C", location="New Delhi")]
+    assert titles(filter_and_rank(jobs, location="Trivandrum", today=TODAY)) == ["A"]
+    assert titles(filter_and_rank(jobs, location="Cochin", today=TODAY)) == ["B"]
+    assert titles(filter_and_rank(jobs, location="Delhi", today=TODAY)) == ["C"]
+
+
+def test_other_countries_expand_too():
+    jobs = [J("A", location="London"), J("B", location="Munich"), J("C", location="Toronto, Ontario"),
+            J("D", location="Sydney NSW")]
+    assert titles(filter_and_rank(jobs, location="United Kingdom", today=TODAY)) == ["A"]
+    assert titles(filter_and_rank(jobs, location="Germany", today=TODAY)) == ["B"]
+    assert titles(filter_and_rank(jobs, location="Canada", today=TODAY)) == ["C"]
+    assert titles(filter_and_rank(jobs, location="Australia", today=TODAY)) == ["D"]

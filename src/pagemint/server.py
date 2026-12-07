@@ -246,31 +246,38 @@ def build_server(client_factory: Callable[[], PageMint] = PageMint, auth_provide
         companies: list[str] | None = None,
         sources: Literal["all", "companies"] = "all",
         limit: int = 25,
+        offset: int = 0,
     ) -> CallToolResult:
         """Search open jobs, best matches first.
 
         Searches your saved companies' hiring systems (or the `companies` given: names or careers-page URLs)
         plus free job sources (Hacker News "Who is hiring?", Arbeitnow, Himalayas) when sources="all".
         remote=True: remote only; False: no remote; null: either. Jobs from company hiring systems are
-        "open"; jobs from free sources are "unverified" (use check_job). Max 100 results.
+        "open"; jobs from free sources are "unverified" (use check_job). location accepts a city or a
+        country ("India" also finds Bangalore, Chennai...). Up to 100 results per call; when there are more,
+        the result has next_offset: call again with offset=next_offset.
         """
         return await limited(lambda user: one_page(user, lambda: jobs().search_jobs(
             query, location=location, remote=remote, posted_within_days=posted_within_days,
-            companies=companies, sources=sources, limit=limit,
+            companies=companies, sources=sources, limit=limit, offset=offset,
         ), kind="job_searches"), "search_jobs")
 
     @server.tool()
     async def company_jobs(
-        company: str, query: str = "", location: str = "", remote: bool | None = None, limit: int = 50
+        company: str, query: str = "", location: str = "", remote: bool | None = None, limit: int = 50,
+        offset: int = 0,
     ) -> CallToolResult:
         """Open jobs at one company, straight from its hiring system.
 
         company: a name (e.g. "Stripe") or a careers-page / job-board URL. PageMint finds the hiring system
-        (Greenhouse, Lever, Ashby, Workday, Recruitee, or job data on any careers page) and adds the company
-        to your saved list for search_jobs. Workday companies need the careers URL.
+        (Greenhouse, Lever, Ashby, Workable, Recruitee, Workday, or job data on any careers page) and adds the
+        company to your saved list for search_jobs. A company with several boards (e.g. one per region) gets
+        all of them. Workday companies need the careers URL. Up to 100 jobs per call; when there are more,
+        the result has next_offset: call again with offset=next_offset.
         """
         return await limited(lambda user: one_page(
-            user, lambda: jobs().company_jobs(company, query=query, location=location, remote=remote, limit=limit),
+            user, lambda: jobs().company_jobs(company, query=query, location=location, remote=remote,
+                                              limit=limit, offset=offset),
             kind="job_searches"), "company_jobs", company if company.startswith("http") else None)
 
     @server.tool()

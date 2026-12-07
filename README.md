@@ -25,33 +25,26 @@ Or run it without installing, using [uv](https://docs.astral.sh/uv/):
 uvx pagemint --help
 ```
 
-### Optional: JavaScript rendering
+### JavaScript rendering
 
-Plain pages work out of the box. For sites that build their content with JavaScript, add the browser extra and download Chromium once (about 150 MB):
+Plain pages work out of the box. For sites that build their content with JavaScript, PageMint uses a Chromium-based browser. It finds Google Chrome, Chromium or Microsoft Edge if one is installed. If not, download Chromium once (about 150 MB):
 
 ```bash
-pip install "pagemint[js]"
 playwright install chromium
 ```
 
 With uv:
 
 ```bash
-uvx --from "pagemint[js]" playwright install chromium
+uvx --from pagemint playwright install chromium
 ```
 
-Without the browser, PageMint still works and tells you when a page needed JavaScript.
+To use a specific browser, set `PAGEMINT_BROWSER_EXECUTABLE` to its path. Without any browser, PageMint still works and tells you when a page needed JavaScript. (`pagemint[js]` from older instructions still installs.)
 
 ## Add it to Claude Code
 
 ```bash
 claude mcp add pagemint -- uvx pagemint
-```
-
-With JavaScript rendering:
-
-```bash
-claude mcp add pagemint -- uvx --from "pagemint[js]" pagemint
 ```
 
 ## Add it to Claude Desktop
@@ -69,7 +62,7 @@ Open **Settings → Developer → Edit Config** (the file is `claude_desktop_con
 }
 ```
 
-For JavaScript rendering use `"args": ["--from", "pagemint[js]", "pagemint"]`. Restart Claude Desktop afterwards.
+Restart Claude Desktop afterwards.
 
 ## Hosted PageMint (claude.ai web and phone)
 
@@ -98,9 +91,13 @@ Fetches one page.
 | `content` | Markdown (default), cleaned main-content HTML (`format="html"`), or empty (`format="links"`) |
 | `links` | Every http(s) link on the page, absolute and de-duplicated |
 | `rendered_js` | `true` if the page was rendered in the browser |
-| `warnings` | Things worth knowing, e.g. a 404 status or a missing browser |
+| `warnings` | Things worth knowing, e.g. a missing browser or scripts that did not load |
 
-`render_js=True` always uses the browser. Without it, PageMint uses the browser automatically only when the plain page has under 200 characters of text.
+If the server answers with an error status (403 access denied, 404, 429, 5xx...), `scrape` returns an `http_error` with the `status_code` and a plain explanation instead of the error page's text. PageMint does not try to get around a 401/403.
+
+JSON, plain text, Markdown, CSV and XML are returned as text; JSON is pretty-printed (in a ```` ```json ```` block for Markdown).
+
+`render_js=True` always uses the browser. Without it, PageMint uses the browser automatically when the plain page has under 200 characters of text, shows unfilled template placeholders (like `{{ title }}` or `[[ offset ]]`), or is an empty JavaScript app shell (for example `<div id="root">` with little else). In the browser it waits until the page text stops changing (up to 6 seconds), and it warns when the page's scripts could not load.
 
 ### `crawl(url, max_pages=20, max_depth=2, same_domain=True, render_js=False)`
 
@@ -109,7 +106,7 @@ Follows links breadth-first from `url` and returns each page as Markdown.
 - `max_depth` counts link hops from the start page (the start page is depth 0).
 - `same_domain=True` stays on the start host (`www.` is treated as the same site).
 - Files such as images, PDFs and archives are not followed.
-- Returns `pages` (url, status_code, title, markdown, depth, truncated, rendered_js), `skipped` (url + reason: robots.txt, blocked, error, limit), `stopped_early` and `warnings`.
+- Returns `pages` (url, status_code, title, markdown, depth, truncated, rendered_js), `skipped` (url + reason: robots.txt, blocked, HTTP error status, error, limit), `stopped_early` and `warnings`.
 
 ### `map(url, limit=500)`
 
@@ -123,8 +120,10 @@ Four more tools find **open** jobs straight from the systems companies use to po
 
 | Tool | What it does |
 |---|---|
-| `company_jobs(company, query="", location="", remote=None, limit=50)` | Open jobs at one company. `company` is a name (`"Stripe"`) or a careers-page / job-board URL. The company is added to your saved list. |
-| `search_jobs(query, location="", remote=None, posted_within_days=None, companies=None, sources="all", limit=25)` | Searches all saved companies (or the `companies` you pass) plus the free job sources below, best matches first. `sources="companies"` skips the free sources. Max 100 results. |
+| `company_jobs(company, query="", location="", remote=None, limit=50, offset=0)` | Open jobs at one company. `company` is a name (`"Stripe"`) or a careers-page / job-board URL. The company is added to your saved list. Up to 100 jobs per call. |
+| `search_jobs(query, location="", remote=None, posted_within_days=None, companies=None, sources="all", limit=25, offset=0)` | Searches all saved companies (or the `companies` you pass) plus the free job sources below, best matches first. `sources="companies"` skips the free sources. Up to 100 results per call. |
+
+Both return `total_matches`, `offset` and `next_offset`. When there are more matches than one call returns, call again with `offset=next_offset`.
 | `check_job(url)` | Is this job still open? Returns `open`, `closed` or `unknown` with the reason, and the full description when open. |
 | `saved_companies(action="list", company=None)` | List, `add` or `remove` saved companies. |
 
@@ -139,21 +138,24 @@ Each job has title, company, location, remote / workplace type, employment type,
 | Ashby | public job posting API | |
 | Workday | the career site's own JSON endpoints | needs the careers URL (e.g. `https://acme.wd5.myworkdayjobs.com/External`) |
 | Recruitee | public offers API | experimental |
+| Workable | public job widget API (`apply.workable.com`) | company name is confirmed from the feed |
 | Any other careers page | schema.org `JobPosting` data that job pages carry for search engines | follows up to 30 job links; expired jobs are dropped |
 | [Hacker News "Who is hiring?"](https://news.ycombinator.com/submitted?id=whoishiring) | HN Algolia API, current and previous month | free text, parsed best effort |
 | [Arbeitnow](https://www.arbeitnow.com) | free job board API | mostly Europe; credited as its terms ask |
 | [Himalayas](https://himalayas.app) | free remote jobs API | rate-limits quickly; skipped with a note when it does |
 
-**Considered and not used:** LinkedIn, Indeed, Glassdoor and ZipRecruiter (their terms forbid scraping or they block bots), SmartRecruiters (its robots.txt blocks all bots except LinkedIn's), Remotive (robots.txt blocks its API), Workable search (rate-limited, and search URLs are disallowed). Workable careers pages are still read through the general reader when they allow it.
+**Considered and not used:** LinkedIn, Indeed, Glassdoor and ZipRecruiter (their terms forbid scraping or they block bots), SmartRecruiters (its robots.txt blocks all bots except LinkedIn's; PageMint tells you when a company uses it), Remotive (robots.txt blocks its API), Workable's job search across companies (rate-limited, and search URLs are disallowed).
 
 ### How finding a company works
 
 - **By URL** (most reliable): PageMint recognises Greenhouse, Lever, Ashby, Workday, Recruitee and Workable links, also when a company's own careers page embeds one. Otherwise it reads the page's job data.
-- **By name**: PageMint tries a few spellings on Greenhouse, Lever and Ashby. A Greenhouse match whose company name agrees is `confirmed`. A Lever or Ashby match is `guessed`, because those feeds don't include the company name, and the result says so. If it's the wrong company, remove it and pass the careers URL instead.
+- **By name**: PageMint tries a few spellings on Greenhouse, Lever, Ashby, Workable and Recruitee, all at once. A match whose feed gives the same company name is `confirmed`; a match from a feed without the company name (Lever, Ashby, some Recruitee sites) is `guessed`, and the result says so. A company can have several boards (for example one per region): PageMint keeps every confirmed board, plus a board named after the full company name ("Verve Group" → `vervegroup`), and shows jobs from all of them. Other boards it finds are listed in `warnings`, not used.
+- **When no board matches the name**, PageMint looks for the careers page: with a web search if you set one up (see below), then at the usual addresses (`careers.<name>.com`, `<name>.com/careers`, `jobs.<name>.com`). It uses a page only if it links to a known hiring system or carries job data. If nothing is found, the error lists everything it tried.
+- If it's the wrong company, remove it and pass the careers URL instead.
 
 ### Matching
 
-Results are ranked by keywords (title matters most, then department, then description) and recency, with no AI involved. `location` is a filter that knows common alternative spellings (Bengaluru/Bangalore, Gurugram/Gurgaon, NYC/New York, UK/United Kingdom...). A remote job matches every location only when it isn't limited to a place: "Remote (worldwide)" matches London, "Remote - US" does not.
+Results are ranked by keywords (title matters most, then department, then description) and recency, with no AI involved. `location` is a filter that knows common alternative spellings (Bengaluru/Bangalore, Gurugram/Gurgaon, NYC/New York, UK/United Kingdom...) and which cities and states belong to a country: `location="India"` also finds jobs listed as "Bangalore" or "Chennai, Tamil Nadu", and `"United States"` finds "Austin, TX". Words match whole ("India" does not match "Indiana"). The city lists cover major job locations, not every town. A remote job matches every location only when it isn't limited to a place: "Remote (worldwide)" matches London, "Remote - US" does not.
 
 ### Your data
 
@@ -311,7 +313,7 @@ PageMint uses only permissively licensed libraries.
 | [lxml](https://lxml.de/) | HTML and sitemap parsing | BSD-3-Clause |
 | [beautifulsoup4](https://www.crummy.com/software/BeautifulSoup/) | HTML tree for Markdown conversion | MIT |
 | [markdownify](https://github.com/matthewwithanm/python-markdownify) | HTML to Markdown | MIT |
-| [playwright](https://github.com/microsoft/playwright-python) (optional `[js]`) | JavaScript rendering | Apache-2.0 |
+| [playwright](https://github.com/microsoft/playwright-python) | JavaScript rendering | Apache-2.0 |
 | [pytest](https://pytest.org/) (development) | Tests | MIT |
 | [pytest-asyncio](https://github.com/pytest-dev/pytest-asyncio) (development) | Async tests | Apache-2.0 |
 | [PyYAML](https://pyyaml.org/) (development) | Checking the hosting files | MIT |
@@ -328,7 +330,7 @@ Both are used unmodified, which is compatible with MIT.
 See [CONTRIBUTING.md](CONTRIBUTING.md). Tests run entirely against a local HTTP server, with no internet access needed:
 
 ```bash
-pip install -e ".[js,dev]"
+pip install -e ".[dev]"
 ```
 
 ```bash

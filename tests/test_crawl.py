@@ -96,8 +96,9 @@ async def test_crawl_records_failed_pages(server, client):
     r = await client.crawl(server.url("/p0"))
     reasons = {s["url"]: s["reason"] for s in r["skipped"]}
     assert "content type" in reasons[server.url("/file")].lower()
-    # A 404 page is still returned (with its status), not skipped.
-    assert any(p["status_code"] == 404 for p in r["pages"])
+    # A 404 page is skipped with a clear reason, not returned as content.
+    assert "not found (HTTP 404)" in reasons[server.url("/missing")]
+    assert all(p["status_code"] == 200 for p in r["pages"])
 
 
 async def test_crawl_invalid_start_url(client):

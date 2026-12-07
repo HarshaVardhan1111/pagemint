@@ -32,7 +32,17 @@ from pagemint.robots import RobotsCache
 from pagemint.safety import Resolver, resolve_and_check, validate_url
 
 _META_CHARSET_RE = re.compile(rb"""<meta[^>]+charset\s*=\s*["']?\s*([A-Za-z0-9_.:-]+)""", re.I)
-_TEXT_TYPES = ("text/html", "application/xhtml+xml", "text/plain")
+_TEXT_TYPES = ("text/html", "application/xhtml+xml", "text/plain", "text/markdown", "text/csv", "text/xml",
+               "application/xml", "application/json", "text/json")
+
+
+def readable_type(mtype: str) -> bool:
+    """Types PageMint can return as text: HTML, plain text, Markdown, CSV, XML and JSON."""
+    return mtype in _TEXT_TYPES or mtype.endswith("+json") or mtype in ("application/rss+xml", "application/atom+xml")
+
+
+def is_json_type(mtype: str) -> bool:
+    return mtype in ("application/json", "text/json") or mtype.endswith("+json")
 _REDIRECT_CODES = {301, 302, 303, 307, 308}
 
 
@@ -45,6 +55,7 @@ class FetchResult:
     content_type: str  # lowercased media type without parameters
     text: str = ""
     redirects: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)  # e.g. scripts the browser could not load
 
     @property
     def is_html(self) -> bool:
@@ -286,9 +297,10 @@ class Fetcher:
                     return urljoin(url, resp.headers["location"].strip())
                 ctype_header = resp.headers.get("content-type")
                 mtype = media_type(ctype_header)
-                if page and mtype and mtype not in _TEXT_TYPES:
+                if page and mtype and not readable_type(mtype):
                     raise ContentTypeError(
-                        f"Unsupported content type '{mtype}' at {url}. PageMint reads HTML and plain text pages."
+                        f"Unsupported content type '{mtype}' at {url}. PageMint reads HTML, text, Markdown, CSV, "
+                        "XML and JSON."
                     )
                 too_large = TooLargeError(f"{url} is larger than the {limit} byte limit ({_mb(limit)}).")
                 declared = resp.headers.get("content-length")

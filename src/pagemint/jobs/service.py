@@ -21,7 +21,7 @@ from pagemint.jobs.store import JobStore, company_key
 log = logging.getLogger("pagemint.jobs")
 
 SEARCH_LIMIT_MAX = 100
-COMPANY_LIMIT_MAX = 50
+COMPANY_LIMIT_MAX = 100
 SOURCE_CACHE_MAX_S = 3600  # free sources update often; cache them for at most an hour
 SOURCE_MODES = ("all", "companies")
 STALE_MAX_S = 48 * 3600  # never serve cached jobs older than this when a refresh fails
@@ -47,12 +47,36 @@ def _iso(ts) -> str | None:
     return datetime.fromtimestamp(ts, timezone.utc).isoformat(timespec="seconds") if ts else None
 
 
+def _page(ranked: list, offset, limit: int, warnings: list[str]) -> tuple[list, int, int | None]:
+    """One page of results; adds a 'call again' hint when more remain."""
+    offset = _clamp(offset, 0, 1_000_000, 0)
+    page = ranked[offset:offset + limit]
+    nxt = offset + len(page) if offset + len(page) < len(ranked) else None
+    if nxt is not None:
+        warnings.append(
+            f"Showing {offset + 1}-{nxt} of {len(ranked)} matches; call again with offset={nxt} for more."
+        )
+    elif offset and not page:
+        warnings.append(f"offset={offset} is past the end: there are {len(ranked)} matches.")
+    return page, offset, nxt
+
+
 def _company_view(c: dict) -> dict:
     return {
         "id": c["id"], "name": c["name"], "system": c["system"], "board": c["board"],
         "careers_url": c.get("careers_url"), "confidence": c.get("confidence"), "job_count": c.get("job_count"),
         "last_refreshed": _iso(c.get("last_refreshed")), "last_error": c.get("last_error"),
     }
+
+
+def _unique(jobs: list[Job]) -> list[Job]:
+    seen: set[str] = set()
+    out = []
+    for j in jobs:
+        if j.url not in seen:
+            seen.add(j.url)
+            out.append(j)
+    return out
 
 
 class JobService:
@@ -71,7 +95,7 @@ class JobService:
         if board.system in READERS:
             jobs, _ = await READERS[board.system].list_jobs(self.client, board)
             return jobs
-        # Workable and any other careers page: the general JobPosting reader.
+        # Any other careers page: the general JobPosting reader.
         return await read_careers_page(self.client, board.careers_url or board.board, deadline)
 
     async def _board_jobs(self, board: Board, deadline: float) -> tuple[list[Job], list[str]]:
@@ -111,44 +135,76 @@ class JobService:
         self.store.cache_jobs(key, jobs)
         return jobs
 
-    async def _resolve(self, company: str) -> tuple[dict, detect.Detection | None]:
-        """A saved company row for a name/URL, detecting and saving it if new."""
+    async def _resolve(self, company: str) -> tuple[list[dict], detect.Detection | None]:
+        """The saved board rows of a company (name/URL), detecting and saving them if new."""
         is_url = company.strip().lower().startswith(("http://", "https://"))
         if not is_url:
-            saved = self.store.get_company(company, user_id=self.user_id)
+            saved = self.store.get_company_boards(company, user_id=self.user_id)
             if saved:
                 return saved, None
         det = await detect.detect_company(self.client, company)
         if det.board is None:
             raise LookupError(det.warnings[0] if det.warnings else f"Could not find '{company}'.")
-        cid = self.store.save_company(det.company_name, det.board, det.confidence, user_id=self.user_id)
-        if det.jobs is not None:
-            self.store.cache_jobs(company_key(det.board), det.jobs)
-        return self.store.get_company(str(cid), user_id=self.user_id), det
+        ids = []
+        for board, jobs in [(det.board, det.jobs), *det.extra]:
+            ids.append(self.store.save_company(det.company_name, board, det.confidence, user_id=self.user_id))
+            if jobs is not None:
+                self.store.cache_jobs(company_key(board), jobs)
+        rows = [self.store.get_company(str(i), user_id=self.user_id) for i in ids]
+        return [r for r in rows if r], det
+
+    async def _company_rows_jobs(self, rows: list[dict], deadline: float) -> tuple[list[Job], list[str]]:
+        """Jobs of all boards of one company. One failing board is a warning unless all fail."""
+        results = await asyncio.gather(
+            *(self._board_jobs(JobStore.board_of(r), deadline) for r in rows), return_exceptions=True)
+        jobs: list[Job] = []
+        warnings: list[str] = []
+        errors = []
+        for row, res in zip(rows, results):
+            if isinstance(res, BaseException):
+                if not isinstance(res, Exception):
+                    raise res
+                errors.append(res)
+                msg = res.message if isinstance(res, PageMintError) else f"{type(res).__name__}: {res}"
+                warnings.append(f"{row['system']} board '{row['board']}' could not be read: {msg}")
+                continue
+            jobs.extend(res[0])
+            warnings.extend(res[1])
+        if errors and len(errors) == len(rows):
+            raise errors[0]
+        return _unique(jobs), warnings
 
     # ---- tools ---------------------------------------------------------
 
     async def company_jobs(self, company: str, query: str = "", location: str = "", remote: bool | None = None,
-                           limit: int = COMPANY_LIMIT_MAX) -> dict:
+                           limit: int = COMPANY_LIMIT_MAX, offset: int = 0) -> dict:
         try:
             if not (company or "").strip():
                 raise InvalidArgumentError("Give a company name or a careers-page URL.")
             limit = _clamp(limit, 1, COMPANY_LIMIT_MAX, COMPANY_LIMIT_MAX)
             try:
-                row, det = await self._resolve(company)
+                rows, det = await self._resolve(company)
             except LookupError as e:
                 return {"company": company, "error": {"type": "not_found", "message": str(e)}}
+            row = rows[0]
             board = JobStore.board_of(row)
             deadline = time.monotonic() + self.settings.jobs_search_budget
-            jobs, warnings = await self._board_jobs(board, deadline)
+            jobs, warnings = await self._company_rows_jobs(rows, deadline)
             ranked = filter_and_rank(jobs, query, location, remote)
+            warnings = (det.warnings if det else []) + warnings
+            page, offset, nxt = _page(ranked, offset, limit, warnings)
+            info = {"name": row["name"], "system": board.system, "board": board.board,
+                    "careers_url": board.careers_url, "confidence": row.get("confidence")}
+            if len(rows) > 1:
+                info["boards"] = [{"system": r["system"], "board": r["board"]} for r in rows]
             return {
-                "company": {"name": row["name"], "system": board.system, "board": board.board,
-                            "careers_url": board.careers_url, "confidence": row.get("confidence")},
-                "jobs": [j.to_dict() for j in ranked[:limit]],
+                "company": info,
+                "jobs": [j.to_dict() for j in page],
                 "total_open": len(jobs),
                 "total_matches": len(ranked),
-                "warnings": (det.warnings if det else []) + warnings + self._warnings(),
+                "offset": offset,
+                "next_offset": nxt,
+                "warnings": warnings + self._warnings(),
             }
         except Exception as e:
             if not isinstance(e, PageMintError):
@@ -157,7 +213,7 @@ class JobService:
 
     async def search_jobs(self, query: str, location: str = "", remote: bool | None = None,
                           posted_within_days: int | None = None, companies: list[str] | None = None,
-                          sources: str = "all", limit: int = 25) -> dict:
+                          sources: str = "all", limit: int = 25, offset: int = 0) -> dict:
         try:
             if sources not in SOURCE_MODES:
                 raise InvalidArgumentError(f"sources must be one of: {', '.join(SOURCE_MODES)}.")
@@ -184,8 +240,8 @@ class JobService:
                     elif exc is not None:
                         skipped.append({"company": resolving[t], "reason": f"{type(exc).__name__}: {exc}"})
                     else:
-                        row, det = t.result()
-                        rows.append(row)
+                        found, det = t.result()
+                        rows.extend(r for r in found if r["id"] not in {x["id"] for x in rows})
                         if det:
                             warnings.extend(det.warnings)
             else:
@@ -223,16 +279,13 @@ class JobService:
                         jobs = result
                     all_jobs.extend(jobs)
 
-            seen: set[str] = set()
-            unique = []
-            for j in all_jobs:
-                if j.url not in seen:
-                    seen.add(j.url)
-                    unique.append(j)
-            ranked = filter_and_rank(unique, query, location, remote, posted_within_days)
+            ranked = filter_and_rank(_unique(all_jobs), query, location, remote, posted_within_days)
+            page, offset, nxt = _page(ranked, offset, limit, warnings)
             return {
-                "jobs": [j.to_dict() for j in ranked[:limit]],
+                "jobs": [j.to_dict() for j in page],
                 "total_matches": len(ranked),
+                "offset": offset,
+                "next_offset": nxt,
                 "searched": {"companies": len(rows), "sources": used_sources},
                 "skipped": skipped,
                 "warnings": warnings + self._warnings(),
@@ -303,10 +356,12 @@ class JobService:
                 raise InvalidArgumentError(f"Give the company to {action}.")
             if action == "add":
                 try:
-                    row, det = await self._resolve(company)
+                    rows, det = await self._resolve(company)
                 except LookupError as e:
                     return {"error": {"type": "not_found", "message": str(e)}}
-                result["added"] = _company_view(row)
+                result["added"] = _company_view(rows[0])
+                if len(rows) > 1:
+                    result["added"]["other_boards"] = [_company_view(r) for r in rows[1:]]
                 if det and det.warnings:
                     result["warnings"] = det.warnings
             elif action == "remove":

@@ -148,3 +148,15 @@ async def client():
     c = PageMint(make_settings())
     yield c
     await c.aclose()
+
+
+@pytest.fixture(autouse=True)
+def _offline_job_discovery(monkeypatch):
+    """Company lookups by name must not reach real hosts in tests: point the probes nowhere and skip
+    the careers-address guesses unless a test sets them."""
+    from pagemint.jobs import detect
+    from pagemint.jobs.readers import recruitee, workable
+
+    monkeypatch.setattr(detect, "GUESS_URLS", ())
+    monkeypatch.setattr(workable, "BASE", "http://127.0.0.1:9")
+    monkeypatch.setattr(recruitee, "HOST_OVERRIDE", "http://127.0.0.1:9")

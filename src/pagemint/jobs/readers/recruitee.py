@@ -31,8 +31,9 @@ def to_job(raw: dict, board: Board) -> Job:
 
 async def list_jobs(client, board: Board) -> tuple[list[Job], str | None]:
     data = await get_json(client, f"{_root(board)}/api/offers/", f"Recruitee site '{board.board}'")
-    raws = data.get("offers") if isinstance(data, dict) else None
-    return [to_job(r, board) for r in raws or [] if isinstance(r, dict) and r.get("title")], None
+    raws = [r for r in (data.get("offers") if isinstance(data, dict) else None) or [] if isinstance(r, dict)]
+    names = [r.get("company_name") for r in raws if isinstance(r.get("company_name"), str) and r.get("company_name")]
+    return [to_job(r, board) for r in raws if r.get("title")], (names[0] if names else None)
 
 
 async def get_job(client, board: Board, slug: str) -> Job | None:

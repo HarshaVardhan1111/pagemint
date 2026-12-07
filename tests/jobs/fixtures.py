@@ -89,3 +89,23 @@ RECRUITEE = {"offers": [
 
 def js(obj) -> str:
     return json.dumps(obj)
+
+
+WORKABLE = {
+    "name": "Acme Corp",
+    "description": "We build things.",
+    "jobs": [
+        {"title": "Ad Operations Analyst", "shortcode": "AB12CD34EF", "employment_type": "Full-time",
+         "telecommuting": False, "department": "Ad Ops", "url": "https://apply.workable.com/j/AB12CD34EF",
+         "application_url": "https://apply.workable.com/j/AB12CD34EF/apply", "published_on": "2026-11-20",
+         "created_at": "2026-11-19", "country": "India", "city": "Chennai", "state": "Tamil Nadu",
+         "locations": [{"country": "India", "countryCode": "IN", "city": "Chennai", "region": "Tamil Nadu",
+                        "hidden": False},
+                       {"country": "India", "countryCode": "IN", "city": "Bengaluru", "region": "Karnataka",
+                        "hidden": False}],
+         "description": "<p>Traffic campaigns in CM360.</p>"},
+        {"title": "Data Engineer", "shortcode": "ZZ99", "employment_type": "Full-time", "telecommuting": True,
+         "department": "", "url": "https://apply.workable.com/j/ZZ99", "published_on": "2026-11-01",
+         "country": "", "city": "", "state": "", "locations": [], "description": "Python"},
+    ],
+}

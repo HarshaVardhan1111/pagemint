@@ -3,10 +3,10 @@ import json
 import pytest
 
 from conftest import Response, make_settings
-from fixtures import GREENHOUSE, GREENHOUSE_JOB, LEVER, js
+from fixtures import GREENHOUSE, GREENHOUSE_JOB, LEVER, WORKABLE, js
 from pagemint.client import PageMint
 from pagemint.jobs import service as service_mod
-from pagemint.jobs.readers import ashby, greenhouse, lever
+from pagemint.jobs.readers import ashby, greenhouse, lever, workable
 from pagemint.jobs.service import JobService
 from pagemint.jobs.sources import arbeitnow, himalayas, hn
 from pagemint.jobs.store import JobStore
@@ -20,7 +20,7 @@ ARBEITNOW = {"data": [{"slug": "py", "company_name": "Euro GmbH", "title": "Pyth
 @pytest.fixture
 def base(server, monkeypatch):
     root = server.url("").rstrip("/")
-    for mod in (greenhouse, ashby, hn, arbeitnow, himalayas):
+    for mod in (greenhouse, ashby, workable, hn, arbeitnow, himalayas):
         monkeypatch.setattr(mod, "BASE", root)
     monkeypatch.setattr(lever, "HOST_OVERRIDE", root)
     server.route("/api/v1/search_by_date", Response(js({"hits": []}), headers=JSON))
@@ -199,3 +199,52 @@ async def test_check_job_company_hosted_greenhouse_url(base, svc):
     assert r["status"] == "closed" and "greenhouse" in r["reason"]  # /jobs/101 not routed → 404 → closed
     base.route("/v1/boards/acme/jobs/101", Response(js(GREENHOUSE_JOB), headers=JSON))
     assert (await svc.check_job("https://acme.example/careers?gh_jid=101"))["status"] == "open"
+
+
+def _many(n):
+    jobs = [dict(GREENHOUSE["jobs"][0], id=1000 + i, title=f"Python Engineer {i}",
+                 absolute_url=f"https://boards.greenhouse.io/acme/jobs/{1000 + i}") for i in range(n)]
+    return {"jobs": jobs, "meta": {"total": n}}
+
+
+async def test_company_jobs_pages_past_the_limit(base, svc):
+    base.route("/v1/boards/acme/jobs", Response(js(_many(130)), headers=JSON))
+    r = await svc.company_jobs("Acme", limit=500)
+    assert len(r["jobs"]) == 100 and r["total_matches"] == 130
+    assert (r["offset"], r["next_offset"]) == (0, 100)
+    assert any("offset=100" in w for w in r["warnings"])
+    r2 = await svc.company_jobs("Acme", limit=100, offset=100)
+    assert len(r2["jobs"]) == 30 and r2["next_offset"] is None
+    assert not {j["url"] for j in r["jobs"]} & {j["url"] for j in r2["jobs"]}
+
+
+async def test_search_jobs_offset(base, svc):
+    base.route("/v1/boards/acme/jobs", Response(js(_many(30)), headers=JSON))
+    r = await svc.search_jobs("python", companies=["Acme"], sources="companies", limit=20, offset=20)
+    assert len(r["jobs"]) == 10 and r["offset"] == 20 and r["next_offset"] is None
+
+
+async def test_company_with_two_boards_merges_jobs(base, svc):
+    base.route("/v1/boards/acme/jobs", Response(js(GREENHOUSE), headers=JSON))
+    base.route("/api/v1/widget/accounts/acme", Response(js(WORKABLE), headers=JSON))
+    r = await svc.company_jobs("Acme", location="India")
+    assert {b["system"] for b in r["company"]["boards"]} == {"greenhouse", "workable"}
+    assert r["total_open"] == 4
+    # "Data Engineer" is remote with no place named, so it matches any location.
+    assert {j["title"] for j in r["jobs"]} == {"Senior Python Engineer", "Ad Operations Analyst", "Data Engineer"}
+    # saved once per board, found again by name with both boards, removed together
+    again = await svc.company_jobs("Acme Corp")
+    assert again["total_open"] == 4 and len(again["company"]["boards"]) == 2
+    out = await svc.saved_companies("remove", "Acme Corp")
+    assert out["removed"] is True and out["count"] == 0
+
+
+async def test_one_board_failing_is_a_warning(base, svc, monkeypatch):
+    base.route("/v1/boards/acme/jobs", Response(js(GREENHOUSE), headers=JSON))
+    base.route("/api/v1/widget/accounts/acme", Response(js(WORKABLE), headers=JSON))
+    await svc.company_jobs("Acme")
+    monkeypatch.setattr(service_mod, "cache_seconds", lambda s: 0)  # force a refresh
+    base.route("/api/v1/widget/accounts/acme", Response("boom", status=500))
+    monkeypatch.setattr(service_mod, "STALE_MAX_S", 0)
+    r = await svc.company_jobs("Acme")
+    assert r["total_open"] == 2 and any("workable board 'acme' could not be read" in w for w in r["warnings"])

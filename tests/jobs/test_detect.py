@@ -1,9 +1,9 @@
 import pytest
 
 from conftest import Response
-from fixtures import ASHBY, GREENHOUSE, LEVER, js
+from fixtures import ASHBY, GREENHOUSE, LEVER, WORKABLE, js
 from pagemint.jobs import detect
-from pagemint.jobs.readers import ashby, greenhouse, lever
+from pagemint.jobs.readers import ashby, greenhouse, lever, workable
 
 JSON = {"Content-Type": "application/json"}
 
@@ -13,6 +13,7 @@ def base(server, monkeypatch):
     root = server.url("").rstrip("/")
     monkeypatch.setattr(greenhouse, "BASE", root)
     monkeypatch.setattr(ashby, "BASE", root)
+    monkeypatch.setattr(workable, "BASE", root)
     monkeypatch.setattr(lever, "HOST_OVERRIDE", root)
     return server
 
@@ -84,3 +85,67 @@ async def test_careers_page_without_known_system_uses_general_reader(base, clien
     base.route("/careers", "<html><body><a href='/careers/dev'>Dev</a></body></html>")
     d = await detect.detect_company(client, base.url("/careers"))
     assert (d.board.system, d.board.board, d.confidence) == ("jsonld", base.url("/careers"), "confirmed")
+
+
+async def test_workable_found_by_name(base, client):
+    base.route("/api/v1/widget/accounts/acme", Response(js(WORKABLE), headers=JSON))
+    d = await detect.detect_company(client, "Acme")
+    assert (d.board.system, d.board.board, d.confidence, d.company_name) == ("workable", "acme", "confirmed", "Acme Corp")
+
+
+async def test_all_boards_of_the_company_are_kept(base, client):
+    # Same company on Greenhouse (one region) and Workable (another): both confirmed, both used.
+    base.route("/v1/boards/acme/jobs", Response(js(GREENHOUSE), headers=JSON))
+    base.route("/api/v1/widget/accounts/acme", Response(js(WORKABLE), headers=JSON))
+    d = await detect.detect_company(client, "Acme")
+    systems = {d.board.system} | {b.system for b, _ in d.extra}
+    assert systems == {"greenhouse", "workable"} and d.confidence == "confirmed"
+    assert any("Showing jobs from all of them" in w for w in d.warnings)
+
+
+async def test_every_slug_is_probed_and_full_name_slug_is_kept(base, client):
+    # "Verve Group": Greenhouse 'verve' says "Verve" (confirmed); Workable 'vervegroup' gives another
+    # name but its slug is the whole name, so it is kept too (the bug: only 'verve' was used).
+    gh = {"jobs": [dict(GREENHOUSE["jobs"][0], company_name="Verve")], "meta": {"total": 1}}
+    base.route("/v1/boards/verve/jobs", Response(js(gh), headers=JSON))
+    base.route("/api/v1/widget/accounts/vervegroup", Response(js(dict(WORKABLE, name="VG")), headers=JSON))
+    d = await detect.detect_company(client, "Verve Group")
+    boards = [(d.board.system, d.board.board)] + [(b.system, b.board) for b, _ in d.extra]
+    assert boards == [("greenhouse", "verve"), ("workable", "vervegroup")]
+
+
+async def test_unrelated_guess_is_not_merged(base, client):
+    base.route("/v1/boards/acme/jobs", Response(js(GREENHOUSE), headers=JSON))
+    base.route("/v0/postings/acme", Response(js(LEVER), headers=JSON))  # Lever gives no company name
+    d = await detect.detect_company(client, "Acme")
+    assert d.extra == [] and any("may be a different company" in w for w in d.warnings)
+
+
+async def test_careers_address_guess_finds_the_board(base, client, monkeypatch):
+    monkeypatch.setattr(detect, "GUESS_URLS", (base.url("/nope/{slug}"), base.url("/site/{slug}/careers")))
+    base.route("/site/zeta/careers", '<html><a href="https://boards.greenhouse.io/zetajobs">Jobs</a></html>')
+    base.route("/v1/boards/zetajobs/jobs", Response(js(GREENHOUSE), headers=JSON))
+    d = await detect.detect_company(client, "Zeta")
+    assert (d.board.system, d.board.board, d.board.careers_url) == ("greenhouse", "zetajobs", base.url("/site/zeta/careers"))
+    assert "found it through" in d.warnings[0]
+
+
+async def test_careers_page_on_smartrecruiters_says_why(base, client, monkeypatch):
+    monkeypatch.setattr(detect, "GUESS_URLS", (base.url("/site/{slug}/careers"),))
+    base.route("/site/zeta/careers", '<a href="https://jobs.smartrecruiters.com/Zeta1/123-analyst">Job</a>')
+    d = await detect.detect_company(client, "Zeta")
+    assert d.board is None and "robots.txt" in d.warnings[0] and "SmartRecruiters" in d.warnings[0]
+    d2 = await detect.detect_company(client, "https://jobs.smartrecruiters.com/Zeta1")
+    assert d2.board is None and "robots.txt" in d2.warnings[0]
+
+
+async def test_not_found_lists_what_was_tried(base, client, monkeypatch):
+    monkeypatch.setattr(detect, "GUESS_URLS", (base.url("/site/{slug}/careers"),))
+    base.route("/site/zeta/careers", "<html><body>About us</body></html>")
+    d = await detect.detect_company(client, "Zeta")
+    assert d.board is None and "Workable" in d.warnings[0] and "/site/zeta/careers" in d.warnings[0]
+
+
+def test_workable_short_job_links_are_not_accounts():
+    assert detect.board_from_url("https://apply.workable.com/j/AB12CD34EF") is None
+    assert detect.job_ref_from_url("https://apply.workable.com/acme/j/AB12CD34EF/")[1] == "AB12CD34EF"

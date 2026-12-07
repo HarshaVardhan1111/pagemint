@@ -55,11 +55,32 @@ async def test_scrape_non_html_returns_error(server, client):
     assert "application/pdf" in r["error"]["message"]
 
 
-async def test_scrape_404_returns_status_and_warning(server, client):
+async def test_scrape_404_is_an_error_with_status(server, client):
     server.route("/gone", Response("<html><body><main><p>Page not found here</p></main></body></html>", status=404))
     r = await client.scrape(server.url("/gone"))
-    assert r["status_code"] == 404
-    assert any("404" in w for w in r["warnings"])
+    assert r["status_code"] == 404 and r["error"]["type"] == "http_error" and r["error"]["status_code"] == 404
+    assert "not found" in r["error"]["message"] and "content" not in r
+
+
+async def test_scrape_403_access_denied_is_an_error(server, client):
+    # Before: an "Access Denied" page came back as normal content with only a warning.
+    server.route("/denied", Response("<html><body><h1>Access Denied</h1><p>Reference #18.abc</p></body></html>",
+                                     status=403))
+    r = await client.scrape(server.url("/denied"))
+    assert r["error"]["type"] == "http_error" and "refused access (HTTP 403)" in r["error"]["message"]
+    assert "does not try to get around" in r["error"]["message"]
+
+
+async def test_scrape_json(server, client):
+    server.route("/api", Response('{"b": [1, 2], "a": "x"}', headers={"Content-Type": "application/json"}))
+    r = await client.scrape(server.url("/api"))
+    assert r["content"].startswith("```json\n{\n  \"b\": [") and r["content"].endswith("\n```")
+    r = await client.scrape(server.url("/api"), format="html")
+    assert r["content"].startswith("{\n  \"b\"")
+    server.route("/feed", Response('{"x": 1}', headers={"Content-Type": "application/ld+json"}))
+    assert "error" not in await client.scrape(server.url("/feed"))
+    server.route("/bad", Response("not json", headers={"Content-Type": "application/json"}))
+    assert (await client.scrape(server.url("/bad")))["content"] == "not json"
 
 
 async def test_decodes_meta_charset(server, client):

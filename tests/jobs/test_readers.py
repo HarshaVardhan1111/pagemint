@@ -4,10 +4,10 @@ from datetime import date, timedelta
 import pytest
 
 from conftest import Response
-from fixtures import ASHBY, GREENHOUSE, GREENHOUSE_JOB, LEVER, RECRUITEE, WORKDAY_DETAIL, js, workday_page
+from fixtures import ASHBY, GREENHOUSE, GREENHOUSE_JOB, LEVER, RECRUITEE, WORKABLE, WORKDAY_DETAIL, js, workday_page
 from pagemint.errors import FetchError
 from pagemint.jobs.model import Board
-from pagemint.jobs.readers import READERS, ashby, greenhouse, lever, recruitee, workday
+from pagemint.jobs.readers import READERS, ashby, greenhouse, lever, recruitee, workable, workday
 
 JSON = {"Content-Type": "application/json"}
 
@@ -15,7 +15,7 @@ JSON = {"Content-Type": "application/json"}
 @pytest.fixture
 def base(server, monkeypatch):
     root = server.url("").rstrip("/")
-    for mod in (greenhouse, ashby):
+    for mod in (greenhouse, ashby, workable):
         monkeypatch.setattr(mod, "BASE", root)
     monkeypatch.setattr(lever, "HOST_OVERRIDE", root)
     monkeypatch.setattr(workday, "HOST_OVERRIDE", root)
@@ -24,7 +24,7 @@ def base(server, monkeypatch):
 
 
 def test_registry():
-    assert set(READERS) == {"greenhouse", "lever", "ashby", "workday", "recruitee"}
+    assert set(READERS) == {"greenhouse", "lever", "ashby", "workday", "recruitee", "workable"}
 
 
 async def test_greenhouse_list_and_fields(base, client):
@@ -137,3 +137,25 @@ async def test_ashby_workplace_type_beats_is_remote(base, client):
     base.route("/posting-api/job-board/acme", Response(js({"jobs": [raw]}), headers=JSON))
     [j], _ = await ashby.list_jobs(client, Board("ashby", "acme"))
     assert j.remote is False and j.workplace_type == "hybrid"
+
+
+async def test_workable_list_and_get(base, client):
+    base.route("/api/v1/widget/accounts/acme", Response(js(WORKABLE), headers=JSON))
+    board = Board("workable", "acme")
+    jobs, name = await workable.list_jobs(client, board)
+    assert name == "Acme Corp" and [j.title for j in jobs] == ["Ad Operations Analyst", "Data Engineer"]
+    j = jobs[0]
+    assert (j.company, j.location, j.department, j.posted_at, j.remote) == (
+        "Acme Corp", "Chennai, Tamil Nadu, India", "Ad Ops", "2026-11-20", None)
+    assert j.locations == ["Chennai, Tamil Nadu, India", "Bengaluru, Karnataka, India"]
+    assert j.url == "https://apply.workable.com/j/AB12CD34EF" and j.job_id == "AB12CD34EF"
+    assert jobs[1].remote is True and jobs[1].location == "" and jobs[1].department is None
+    assert (await workable.get_job(client, board, "ab12cd34ef")).title == "Ad Operations Analyst"
+    assert await workable.get_job(client, board, "GONE") is None
+
+
+async def test_recruitee_company_name_from_offers(base, client):
+    data = {"offers": [dict(RECRUITEE["offers"][0], company_name="Acme Corp")]}
+    base.route("/api/offers/", Response(js(data), headers=JSON))
+    _, name = await recruitee.list_jobs(client, Board("recruitee", "acme", host="acme.recruitee.com"))
+    assert name == "Acme Corp"

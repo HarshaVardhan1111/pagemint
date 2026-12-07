@@ -71,8 +71,11 @@ def _ref(url: str) -> tuple[Board, str | None] | None:
         job = segs[1] if len(segs) >= 2 and segs[0] == "o" else None
         return Board("recruitee", m.group(1), host=host), job
 
-    if host == "apply.workable.com" and segs:
+    if host == "apply.workable.com" and segs and segs[0] not in ("j", "api"):
         return Board("workable", segs[0], careers_url=url), (segs[2] if len(segs) >= 3 and segs[1] == "j" else None)
+
+    if host in ("jobs.smartrecruiters.com", "careers.smartrecruiters.com") and segs:
+        return Board("smartrecruiters", segs[0], careers_url=url), (segs[1] if len(segs) >= 2 else None)
     return None
 
 
@@ -106,10 +109,30 @@ _ATS_IN_HTML_RE = re.compile(
     r"""|jobs\.ashbyhq\.com/[^"'\s<>\\]+"""
     r"""|[a-z0-9-]+\.wd\d+\.myworkdayjobs\.com/[^"'\s<>\\]+"""
     r"""|[a-z0-9-]+\.recruitee\.com[^"'\s<>\\]*"""
-    r"""|apply\.workable\.com/[^"'\s<>\\]+)""",
+    r"""|apply\.workable\.com/[^"'\s<>\\]+"""
+    r"""|(?:jobs|careers)\.smartrecruiters\.com/[^"'\s<>\\]+)""",
     re.I,
 )
-PROBE_SYSTEMS = ("greenhouse", "lever", "lever_eu", "ashby")
+PROBE_SYSTEMS = ("greenhouse", "lever", "lever_eu", "ashby", "workable", "recruitee")
+PRETTY = {"greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby", "workable": "Workable",
+          "recruitee": "Recruitee", "workday": "Workday", "smartrecruiters": "SmartRecruiters", "jsonld": "careers page"}
+# Pages tried when no hiring-system board matches the name. {slug} is the company name without spaces.
+GUESS_URLS = (
+    "https://careers.{slug}.com/",
+    "https://www.{slug}.com/careers",
+    "https://jobs.{slug}.com/",
+    "https://{slug}.com/careers",
+)
+DISCOVERY_TIMEOUT_S = 20.0
+_CAREER_PATH_RE = re.compile(r"career|jobs|join|hiring|work-with-us|vacanc|openings", re.I)
+
+
+def smartrecruiters_message(company: str, url: str | None = None) -> str:
+    where = f" ({url})" if url else ""
+    return (
+        f"{company} lists its jobs on SmartRecruiters{where}. SmartRecruiters' robots.txt does not allow automated "
+        "access, so PageMint does not read it. Open the page in a browser to see the jobs."
+    )
 
 
 @dataclass
@@ -119,6 +142,8 @@ class Detection:
     confidence: str | None  # confirmed | guessed | None
     warnings: list[str] = field(default_factory=list)
     jobs: list[Job] | None = None  # jobs fetched while detecting (reused by the caller)
+    # More boards of the same company (e.g. one per region). Each is (board, jobs or None).
+    extra: list[tuple[Board, list[Job] | None]] = field(default_factory=list)
 
 
 def _words(name: str) -> list[str]:
@@ -151,6 +176,8 @@ def _probe_board(system: str, slug: str) -> Board:
         return Board("lever", slug, host="api.lever.co")
     if system == "lever_eu":
         return Board("lever", slug, host="api.eu.lever.co")
+    if system == "recruitee":
+        return Board("recruitee", slug, host=f"{slug}.recruitee.com")
     return Board(system, slug)
 
 
@@ -165,60 +192,165 @@ async def _list(client: "PageMint", board: Board) -> tuple[list[Job], str | None
     return jobs, name
 
 
+def _label(board: Board, n: int) -> str:
+    return f"{PRETTY.get(board.system, board.system)} '{board.board}' ({n} jobs)"
+
+
 async def _detect_by_name(client: "PageMint", name: str) -> Detection:
-    for slug in slug_candidates(name):
-        boards = [_probe_board(s, slug) for s in PROBE_SYSTEMS]
-        results = await asyncio.gather(*(_list(client, b) for b in boards))
-        found = []
-        for board, res in zip(boards, results):
-            if not res or not res[0]:
-                continue
-            jobs, company = res
-            confidence = "confirmed" if company and names_match(name, company) else "guessed"
-            found.append((confidence == "confirmed", len(jobs), board, jobs, company))
-        if not found:
+    """Probe every hiring system with every slug at once, then keep all boards that belong to the company."""
+    core = _words(name)
+    full_slugs = {"".join(core), "-".join(core)}
+    boards = [_probe_board(s, slug) for slug in slug_candidates(name) for s in PROBE_SYSTEMS]
+    results = await asyncio.gather(*(_list(client, b) for b in boards))
+    found = []
+    for board, res in zip(boards, results):
+        if not res or not res[0]:
             continue
-        found.sort(key=lambda f: (f[0], f[1]), reverse=True)
-        confirmed, _, board, jobs, company = found[0]
-        warnings = []
-        if not confirmed:
-            pretty = {"greenhouse": "Greenhouse", "lever": "Lever", "ashby": "Ashby"}[board.system]
-            warnings.append(
-                f"Found a {pretty} board '{board.board}'. If this is not the company you meant, "
-                "pass its careers-page URL."
-            )
-        for _, n, other, _, _ in found[1:]:
-            warnings.append(f"Also found a {other.system} board '{other.board}' with {n} jobs; using {board.system}.")
-        return Detection(board, company or name, "confirmed" if confirmed else "guessed", warnings, jobs)
+        jobs, company = res
+        confirmed = bool(company and names_match(name, company))
+        exact = board.board.lower() in full_slugs
+        found.append({"confirmed": confirmed, "exact": exact, "board": board, "jobs": jobs, "company": company})
+    if not found:
+        return await _discover(client, name)
+    # Confirmed by the board's own company name first, then the full-name slug, then the biggest board.
+    found.sort(key=lambda f: (f["confirmed"], f["exact"], len(f["jobs"])), reverse=True)
+    # Keep every confirmed board, and unconfirmed boards whose slug is the whole multi-word name
+    # ("Verve Group" -> "vervegroup"): companies often use one board per region or brand.
+    chosen = [f for f in found if f["confirmed"] or (f["exact"] and len(core) >= 2)] or found[:1]
+    others = [f for f in found if f not in chosen]
+    top = chosen[0]
+    warnings = []
+    if not top["confirmed"]:
+        warnings.append(
+            f"Found a {PRETTY[top['board'].system]} board '{top['board'].board}'. If this is not the company you "
+            "meant, pass its careers-page URL."
+        )
+    if len(chosen) > 1:
+        warnings.append(
+            f"Found {len(chosen)} job boards for {top['company'] or name}: "
+            + ", ".join(_label(f["board"], len(f["jobs"])) for f in chosen)
+            + ". Showing jobs from all of them."
+        )
+    for f in others:
+        warnings.append(
+            f"Also found a {f['board'].system} board '{f['board'].board}' with {len(f['jobs'])} jobs that may be a "
+            "different company; not used. Pass its URL to add it."
+        )
+    return Detection(
+        top["board"], top["company"] or name, "confirmed" if top["confirmed"] else "guessed", warnings, top["jobs"],
+        extra=[(f["board"], f["jobs"]) for f in chosen[1:]],
+    )
+
+
+async def _page_to_detection(client: "PageMint", url: str, company: str) -> Detection | None:
+    """A careers page that links to a hiring system or carries job data; None if it has neither."""
+    from pagemint.jobs.jsonld import parse_jobpostings
+
+    try:
+        res = await client.fetcher.fetch(url)
+    except PageMintError as e:
+        log.debug("careers guess %s failed: %s", url, e.message)
+        return None
+    if not (200 <= res.status_code < 300):
+        return None
+    board = _board_in_html(res.text)
+    if board is not None:
+        board.careers_url = res.url
+        return await _detection_for_board(client, board, company)
+    if parse_jobpostings(res.text, res.url):
+        return Detection(Board("jsonld", res.url, careers_url=res.url), company, "guessed",
+                         [f"Found job data on {res.url}. If this is not the company you meant, pass its careers-page URL."])
+    return None
+
+
+async def _search_candidates(client: "PageMint", name: str) -> tuple[list[str], str | None]:
+    """Careers-page URLs from web search, when the user set up a search provider. ATS links first."""
+    from pagemint.search.service import configured, run_search
+
+    if not configured(client.settings):
+        return [], None
+    result = await run_search(client, f"{name} careers jobs", limit=10)
+    if "error" in result:
+        return [], None
+    urls = [r.get("url") for r in result.get("results", []) if r.get("url")]
+    slugs = [s.replace("-", "") for s in slug_candidates(name)]
+    ats = [u for u in urls if board_from_url(u) is not None]
+    pages = [
+        u for u in urls if u not in ats and _CAREER_PATH_RE.search(u)
+        and any(s in (urlsplit(u).hostname or "").replace("-", "") for s in slugs)
+    ]
+    return ats + pages[:3], result.get("provider")
+
+
+async def _discover(client: "PageMint", name: str) -> Detection:
+    """No board matched the name: look for the company's careers page (web search, then common addresses)."""
+    tried = ["Greenhouse, Lever, Ashby, Workable and Recruitee by name"]
+    searched, provider = await _search_candidates(client, name)
+    if provider:
+        tried.append(f"a web search ({provider})")
+    slug = next((s for s in slug_candidates(name) if "-" not in s), None)
+    guesses = [g.format(slug=slug) for g in GUESS_URLS] if slug else []
+    if guesses:
+        tried.append("the usual careers addresses (" + ", ".join(guesses) + ")")
+    candidates = list(dict.fromkeys(searched + guesses))
+
+    async def one(url: str) -> Detection | None:
+        ats = board_from_url(url)
+        if ats is not None:
+            return await _detection_for_board(client, ats, name)
+        return await _page_to_detection(client, url, name)
+
+    tasks = [asyncio.ensure_future(one(u)) for u in candidates]
+    try:
+        if tasks:
+            await asyncio.wait(tasks, timeout=DISCOVERY_TIMEOUT_S)
+    finally:
+        for t in tasks:
+            if not t.done():
+                t.cancel()
+    for url, t in zip(candidates, tasks):  # in priority order
+        if t.done() and not t.cancelled() and t.exception() is None and t.result() is not None:
+            det = t.result()
+            if det.board is not None and det.board.system not in ("smartrecruiters",):
+                det.warnings.insert(0, f"'{name}' is not on a hiring system by that name; found it through {url}.")
+            return det
     return Detection(None, name, None, [
-        f"Could not find '{name}' on Greenhouse, Lever or Ashby. Pass its careers-page URL instead "
+        f"Could not find '{name}'. Tried " + "; ".join(tried) + ". Pass its careers-page URL instead "
         "(Workday and other hiring systems need the URL)."
     ])
 
 
-async def _detect_by_url(client: "PageMint", url: str) -> Detection:
-    board = board_from_url(url)
-    careers_url = None
-    if board is None:
-        res = await client.fetcher.fetch(url)
-        for m in _ATS_IN_HTML_RE.finditer(res.text):
-            link = m.group(0)
-            link = ("https:" + link) if link.startswith("//") else link
-            board = board_from_url(link.replace("&amp;", "&"))
-            if board is not None:
-                careers_url = res.url
-                break
-        if board is None:
-            return Detection(Board("jsonld", res.url, careers_url=res.url), urlsplit(res.url).hostname or url, "confirmed")
-    if careers_url:
-        board.careers_url = careers_url
-    if board.system == "workable":
-        return Detection(board, board.board, "confirmed")
+def _board_in_html(text: str) -> Board | None:
+    for m in _ATS_IN_HTML_RE.finditer(text):
+        link = m.group(0)
+        link = ("https:" + link) if link.startswith("//") else link
+        board = board_from_url(link.replace("&amp;", "&"))
+        if board is not None:
+            return board
+    return None
+
+
+async def _detection_for_board(client: "PageMint", board: Board, company: str | None = None) -> Detection:
+    if board.system == "smartrecruiters":
+        return Detection(None, company or board.board, None,
+                         [smartrecruiters_message(company or board.board, board.careers_url)])
     listed = await _list(client, board)
     if listed is None:
-        return Detection(board, board.board, "confirmed", [f"Could not read the {board.system} board '{board.board}' right now."], None)
+        return Detection(board, company or board.board, "confirmed",
+                         [f"Could not read the {board.system} board '{board.board}' right now."], None)
     jobs, name = listed
-    return Detection(board, name or board.board, "confirmed", [], jobs)
+    return Detection(board, name or company or board.board, "confirmed", [], jobs)
+
+
+async def _detect_by_url(client: "PageMint", url: str) -> Detection:
+    board = board_from_url(url)
+    if board is None:
+        res = await client.fetcher.fetch(url)
+        board = _board_in_html(res.text)
+        if board is None:
+            return Detection(Board("jsonld", res.url, careers_url=res.url), urlsplit(res.url).hostname or url, "confirmed")
+        board.careers_url = res.url
+    return await _detection_for_board(client, board)
 
 
 async def detect_company(client: "PageMint", company: str) -> Detection:

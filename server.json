@@ -3,7 +3,7 @@
   "name": "io.github.HarshaVardhan1111/pagemint",
   "title": "PageMint",
   "description": "Free MCP server: web pages to clean Markdown, site crawl and map, open-job search, web search.",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "repository": {
     "url": "https://github.com/HarshaVardhan1111/pagemint",
     "source": "github"
@@ -12,7 +12,7 @@
     {
       "registryType": "pypi",
       "identifier": "pagemint",
-      "version": "0.1.1",
+      "version": "0.1.2",
       "runtimeHint": "uvx",
       "transport": { "type": "stdio" },
       "environmentVariables": [

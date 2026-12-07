@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from datetime import date, timedelta
 
+from pagemint.jobs import places
 from pagemint.jobs.model import Job
 
 _WORD_RE = re.compile(r"[a-z0-9+#.]+")
@@ -12,17 +13,7 @@ STOP_WORDS = {
     "a", "an", "and", "the", "in", "on", "at", "for", "of", "to", "with", "or", "job", "jobs", "role", "roles",
     "position", "positions", "opening", "openings", "remote", "hiring", "near", "me",
 }
-LOCATION_ALIASES = [
-    {"bengaluru", "bangalore"},
-    {"gurugram", "gurgaon"},
-    {"mumbai", "bombay"},
-    {"new york", "nyc", "new york city"},
-    {"san francisco", "sf", "bay area"},
-    {"united kingdom", "uk", "great britain", "england"},
-    {"united states", "us", "usa", "u.s.", "united states of america"},
-    {"chennai", "madras"},
-    {"kolkata", "calcutta"},
-]
+LOCATION_ALIASES = places.ALIASES  # kept for older imports
 DESC_CAP = 5
 # Words found in many job titles. They count for less, and a query that also has a
 # specific word (e.g. "python") only matches jobs that mention the specific word.
@@ -51,22 +42,16 @@ def terms(text: str) -> list[str]:
 
 
 def _location_variants(location: str) -> set[str]:
-    loc = location.strip().lower()
-    for group in LOCATION_ALIASES:
-        if loc in group:
-            return set(group)
-    return {loc}
+    return places.aliases(location)
 
 
 def _matches_location(job: Job, wanted: set[str]) -> bool:
-    haystack = " | ".join([job.location or "", *job.locations]).lower()
-    for variant in wanted:
-        if len(variant) <= 3:  # short codes like "us", "uk", "sf": whole-word match
-            if re.search(rf"(?<![a-z]){re.escape(variant)}(?![a-z])", haystack):
-                return True
-        elif variant in haystack:
-            return True
-    return False
+    texts = [t for t in [job.location or "", *job.locations] if t]
+    haystack = " | ".join(texts).lower()
+    if any(places.word_in(v, haystack) for v in wanted):
+        return True
+    country = next((places.country_of(v) for v in wanted if places.country_of(v)), None)
+    return bool(country) and any(places.in_country(country, t) for t in texts)
 
 
 _ANYWHERE_RE = re.compile(

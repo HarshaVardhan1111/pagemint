@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import re
 import time
@@ -15,13 +16,14 @@ from pagemint.browser import BrowserRenderer
 from pagemint.errors import (
     BrowserUnavailableError,
     FetchTimeoutError,
+    HTTPStatusError,
     InvalidArgumentError,
     InvalidURLError,
     PageMintError,
     error_dict,
 )
 from pagemint.extract import extract_main
-from pagemint.fetcher import Fetcher, FetchResult
+from pagemint.fetcher import Fetcher, FetchResult, is_json_type
 from pagemint.links import links_from_doc, normalize_url, same_site
 from pagemint.markdown import to_markdown
 from pagemint.sitemap import parse_sitemap
@@ -41,6 +43,10 @@ _SKIP_EXT_RE = re.compile(
 MAX_SITEMAP_FILES = 50
 RENDER_GRACE = 5.0  # seconds on top of page_timeout for the whole browser render
 MAX_SITEMAP_NESTING = 3
+# Two or more unfilled {{ x }} / [[ x ]] placeholders mean the page is a client-side template.
+TEMPLATE_MARKERS_NEED_JS = 2
+# A page with an empty app container (e.g. <div data-react-class=...>) and little text needs JavaScript.
+APP_ROOT_TEXT_CHARS = 1500
 
 
 def _looks_like_file(url: str) -> bool:
@@ -75,15 +81,31 @@ class PageMint:
             raise InvalidURLError(f"Invalid URL '{url}'. Only absolute http:// and https:// URLs are supported.")
         return norm
 
+    @staticmethod
+    def _text_content(res: FetchResult, format: str) -> str:
+        """Content of a non-HTML page. JSON is pretty-printed (fenced as a code block in markdown)."""
+        if format == "links":
+            return ""
+        text = res.text
+        if is_json_type(res.content_type):
+            try:
+                text = json.dumps(json.loads(text), indent=2, ensure_ascii=False)
+            except ValueError:
+                return text
+            if format == "markdown":
+                return f"```json\n{text}\n```"
+        return text
+
     def _build_page(self, res: FetchResult, format: str) -> dict:
-        warnings: list[str] = []
+        warnings: list[str] = list(res.warnings)
         if not 200 <= res.status_code < 300:
             warnings.append(f"The server answered HTTP {res.status_code}; content may be an error page.")
         if not res.is_html:
             return {
                 "url": res.url, "status_code": res.status_code, "title": None,
-                "content": "" if format == "links" else res.text, "links": [],
-                "rendered_js": False, "warnings": warnings, "_text_len": len(res.text.strip()),
+                "content": self._text_content(res, format), "links": [],
+                "rendered_js": False, "warnings": warnings, "_text_len": len(res.text.strip()), "_markers": 0,
+                "_app_roots": 0,
             }
         ex = extract_main(res.text, res.url)
         links = links_from_doc(ex.doc, res.url) if ex.doc is not None else []
@@ -96,6 +118,7 @@ class PageMint:
         return {
             "url": res.url, "status_code": res.status_code, "title": ex.title, "content": content,
             "links": links, "rendered_js": False, "warnings": warnings, "_text_len": ex.text_len,
+            "_markers": ex.template_markers, "_app_roots": ex.empty_app_roots,
         }
 
     async def _render(self, url: str) -> FetchResult:
@@ -123,26 +146,43 @@ class PageMint:
         tried automatically (when installed).
         """
         if render_js:
-            page = self._build_page(await self._render(url), format)
+            res = await self._render(url)
+            if res.status_code >= 400:
+                raise HTTPStatusError(res.url, res.status_code)
+            page = self._build_page(res, format)
             page["rendered_js"] = True
             return page
         res = await self.fetcher.fetch(url)
+        if res.status_code >= 400:
+            raise HTTPStatusError(res.url, res.status_code)
         page = self._build_page(res, format)
-        if not (res.is_html and 200 <= res.status_code < 300 and page["_text_len"] < self.settings.js_fallback_chars):
+        thin = page["_text_len"] < self.settings.js_fallback_chars
+        templated = page["_markers"] >= TEMPLATE_MARKERS_NEED_JS
+        app_shell = page["_app_roots"] > 0 and page["_text_len"] < APP_ROOT_TEXT_CHARS
+        if not (res.is_html and 200 <= res.status_code < 300 and (thin or templated or app_shell)):
             return page
+        why = ("almost no text" if thin else "unfilled template placeholders (like {{ x }})" if templated
+               else "empty JavaScript app containers")
         try:
-            rendered = self._build_page(await self._render(res.url), format)
+            rendered_res = await self._render(res.url)
+            if rendered_res.status_code >= 400:
+                raise HTTPStatusError(rendered_res.url, rendered_res.status_code)
+            rendered = self._build_page(rendered_res, format)
         except BrowserUnavailableError:
-            page["warnings"].append(
-                "This page has almost no text without JavaScript. " + BrowserRenderer.install_hint()
-            )
+            page["warnings"].append(f"This page has {why} without JavaScript. " + BrowserRenderer.install_hint())
             return page
         except PageMintError as e:
             page["warnings"].append(f"JavaScript rendering was tried and failed: {e.message}")
             return page
-        if rendered["_text_len"] > page["_text_len"]:
+        if rendered["_markers"] < page["_markers"] or rendered["_text_len"] > page["_text_len"]:
             rendered["rendered_js"] = True
             return rendered
+        page["warnings"] += [w for w in rendered["warnings"] if w not in page["warnings"]]
+        if templated:
+            page["warnings"].append(
+                "This page shows unfilled template placeholders (like {{ x }}) even after JavaScript; "
+                "its content may not have loaded."
+            )
         return page
 
     # ---- operations ----------------------------------------------------
@@ -154,11 +194,16 @@ class PageMint:
             target = self._check_url(url)
             page = await self._get_page(target, format, render_js)
             page.pop("_text_len", None)
+            page.pop("_markers", None)
+            page.pop("_app_roots", None)
             return page
         except Exception as e:  # never let one page crash the caller
             if not isinstance(e, PageMintError):
                 log.exception("scrape failed for %s", url)
-            return {"url": url, **error_dict(e)}
+            out = {"url": url, **error_dict(e)}
+            if isinstance(e, HTTPStatusError):
+                out["status_code"] = e.status_code
+            return out
 
     async def crawl(
         self,

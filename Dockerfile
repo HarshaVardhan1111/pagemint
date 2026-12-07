@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-RUN pip install --no-cache-dir ".[js]" \
+RUN pip install --no-cache-dir "." \
  && if [ "$WITH_BROWSER" = "1" ]; then python -m playwright install --with-deps chromium; fi \
  && useradd --create-home --uid 10001 pagemint \
  && mkdir -p /data && chown pagemint /data
